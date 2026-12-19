@@ -16,9 +16,15 @@ DB_FILE = "wwtp_projects.pkl"
 # ==========================================
 def load_database():
     if os.path.exists(DB_FILE):
-        with open(DB_FILE, "rb") as f:
-            return pickle.load(f)
-    return {"Default Project": []} 
+        try:
+            # Only load trusted local project files created by this app.
+            with open(DB_FILE, "rb") as f:
+                data = pickle.load(f)
+            if isinstance(data, dict) and len(data) > 0:
+                return data
+        except (pickle.UnpicklingError, EOFError, OSError, AttributeError, ValueError):
+            st.warning(f"Could not read '{DB_FILE}'. Starting with a fresh Default Project.")
+    return {"Default Project": []}
 
 def save_database(db):
     with open(DB_FILE, "wb") as f:
@@ -38,68 +44,180 @@ st.session_state['system'] = st.session_state['db'][st.session_state['current_pr
 # BACKEND: The Data Model & Math Engine
 # ==========================================
 
+def _solve_villemonte_head(h_free, h2, exponent=1.5):
+    """Solve Villemonte (1947) submerged weir/flume upstream head h1 > h2.
+
+    Q_sub / Q_free = (1 - (h2 / h1)^n)^0.385  =>  h1^n * (1 - (h2 / h1)^n)^0.385 = h_free^n.
+    """
+    if h_free <= 0.0:
+        return max(h2, 0.0)
+    if h2 <= 0.0:
+        return h_free
+    target = h_free ** exponent
+    def rhs(h1):
+        return (h1 ** exponent) * ((1.0 - (h2 / h1) ** exponent) ** 0.385)
+    lo = h2
+    span = max(h_free, h2 * 0.1, 1e-6)
+    hi = h2 + span
+    for _ in range(60):
+        if rhs(hi) >= target:
+            break
+        span *= 2.0
+        hi = h2 + span
+    for _ in range(70):
+        mid = 0.5 * (lo + hi)
+        if rhs(mid) < target:
+            lo = mid
+        else:
+            hi = mid
+    return 0.5 * (lo + hi)
+
+
 class RectangularWeir:
     def __init__(self, name, crest_length, crest_elevation, floor_elevation):
+        if crest_length <= 0:
+            raise ValueError("Crest length must be greater than 0.")
         self.name = name
         self.L = crest_length
         self.crest_elev = crest_elevation
         self.floor_elev = floor_elevation
 
     def calculate_hydraulics(self, flow_array_cfs, tailwater_array=None):
-        safe_flow = np.maximum(flow_array_cfs, 0.001) 
-        head = (safe_flow / (3.33 * self.L))**(2/3)
-        free_wse = self.crest_elev + head
-        
-        if tailwater_array is not None:
-            actual_wse = np.maximum(free_wse, tailwater_array)
-            is_submerged = ["Yes" if d_hgl > free else "No" for d_hgl, free in zip(tailwater_array, free_wse)]
-        else:
-            actual_wse = free_wse
-            is_submerged = ["No"] * 4
+        actual_wse = []
+        is_submerged = []
+        tw_iter = tailwater_array if tailwater_array is not None else [None] * len(flow_array_cfs)
+        for Q, tw in zip(flow_array_cfs, tw_iter):
+            if Q <= 0.0:
+                actual_wse.append(max(self.crest_elev, tw) if tw is not None else self.crest_elev)
+                is_submerged.append("Zero Flow")
+                continue
+            h_free = (Q / (3.33 * self.L)) ** (2.0 / 3.0)
+            if tw is not None and tw > self.crest_elev:
+                h2 = tw - self.crest_elev
+                h1 = _solve_villemonte_head(h_free, h2, exponent=1.5)
+                actual_wse.append(self.crest_elev + h1)
+                is_submerged.append("Yes")
+            else:
+                actual_wse.append(self.crest_elev + h_free)
+                is_submerged.append("No")
+        actual_wse = np.array(actual_wse, dtype=float)
         return actual_wse, actual_wse, is_submerged
+
 
 class RectangularChannel:
     def __init__(self, name, length, width, inv_up, inv_down, n_val):
+        if length <= 0:
+            raise ValueError("Channel length must be greater than 0.")
+        if width <= 0:
+            raise ValueError("Channel width must be greater than 0.")
+        if n_val <= 0:
+            raise ValueError("Manning's n must be greater than 0.")
         self.name = name
         self.L = length
         self.b = width
         self.inv_up = inv_up
         self.inv_down = inv_down
         self.n = n_val
-        self.S = max((self.inv_up - self.inv_down) / self.L, 0.00001)
+        self.raw_slope = (self.inv_up - self.inv_down) / self.L
+        self.S = self.raw_slope if self.raw_slope > 0 else 0.0
 
     def _calc_manning_flow(self, y):
-        if y <= 0: return 0.0
+        if y <= 0 or self.S <= 0:
+            return 0.0
         area = self.b * y
-        perimeter = self.b + (2 * y)
+        perimeter = self.b + (2.0 * y)
         R = area / perimeter
-        return (1.49 / self.n) * area * (R**(2/3)) * math.sqrt(self.S)
+        return (1.49 / self.n) * area * (R ** (2.0 / 3.0)) * math.sqrt(self.S)
+
+    def _calc_friction_slope(self, Q, y):
+        if Q <= 0 or y <= 0:
+            return 0.0
+        area = self.b * y
+        perimeter = self.b + (2.0 * y)
+        R = area / perimeter
+        return ((Q * self.n) / (1.49 * area * (R ** (2.0 / 3.0)))) ** 2
+
+    def _solve_normal_depth(self, Q):
+        if Q <= 0 or self.S <= 0:
+            return 0.0
+        y_min = 0.0
+        y_max = 10.0
+        while self._calc_manning_flow(y_max) < Q and y_max < 1e6:
+            y_max *= 2.0
+        for _ in range(70):
+            y_mid = 0.5 * (y_min + y_max)
+            if self._calc_manning_flow(y_mid) < Q:
+                y_min = y_mid
+            else:
+                y_max = y_mid
+        return 0.5 * (y_min + y_max)
 
     def calculate_hydraulics(self, flow_array_cfs, tailwater_array=None):
-        depths = []
-        for Q in flow_array_cfs:
-            y_min, y_max = 0.0, 100.0 
-            y_guess = 5.0 
-            for _ in range(50):
-                Q_guess = self._calc_manning_flow(y_guess)
-                if Q_guess < Q: y_min = y_guess 
-                else: y_max = y_guess 
-                y_guess = (y_min + y_max) / 2.0
-            depths.append(y_guess)
-            
-        hgl_up = self.inv_up + np.array(depths)
-        hgl_down = self.inv_down + np.array(depths)
-        is_submerged = ["No"] * 4
-        
-        if tailwater_array is not None:
-            actual_hgl_down = np.maximum(hgl_down, tailwater_array)
-            actual_hgl_up = actual_hgl_down + (hgl_up - hgl_down)
-            is_submerged = ["Yes" if tw > hd else "No" for tw, hd in zip(tailwater_array, hgl_down)]
-            return actual_hgl_up, actual_hgl_down, is_submerged
-        return hgl_up, hgl_down, is_submerged
+        hgl_up_list, hgl_down_list, status_list = [], [], []
+        tw_iter = tailwater_array if tailwater_array is not None else [None] * len(flow_array_cfs)
+
+        for Q, tw in zip(flow_array_cfs, tw_iter):
+            if Q <= 0.0:
+                h_d = max(self.inv_down, tw) if tw is not None else self.inv_down
+                h_u = max(self.inv_up, tw) if tw is not None else self.inv_up
+                status = "Zero Flow"
+            elif self.raw_slope <= 0.0:
+                y_c = ((Q ** 2) / (G * (self.b ** 2))) ** (1.0 / 3.0)
+                h_d = max(tw, self.inv_down + y_c) if tw is not None else self.inv_down + y_c
+                y_dn = max(h_d - self.inv_down, y_c)
+                h_u_est = h_d
+                for _ in range(6):
+                    y_up_est = max(h_u_est - self.inv_up, y_c)
+                    y_avg = 0.5 * (y_dn + y_up_est)
+                    hl = self._calc_friction_slope(Q, y_avg) * self.L
+                    h_u_est = h_d + hl
+                h_u = max(h_d, h_u_est)
+                status = "Yes (Adverse)" if self.raw_slope < 0.0 else "Yes (Flat)"
+            else:
+                y_n = self._solve_normal_depth(Q)
+                y_c = ((Q ** 2) / (G * (self.b ** 2))) ** (1.0 / 3.0)
+                free_h_u = self.inv_up + y_n
+                free_h_d = self.inv_down + y_n
+                if tw is not None and tw > free_h_d:
+                    h_d = tw
+                    y_dn = max(tw - self.inv_down, y_c)
+                    if tw >= free_h_u:
+                        h_u_est = tw
+                        for _ in range(6):
+                            y_up_est = max(h_u_est - self.inv_up, y_c)
+                            y_avg = 0.5 * (y_dn + y_up_est)
+                            hl = self._calc_friction_slope(Q, y_avg) * self.L
+                            h_u_est = tw + hl
+                        h_u = max(tw, h_u_est)
+                    else:
+                        hl = self._calc_friction_slope(Q, y_dn) * self.L
+                        h_u = max(free_h_u, tw + hl)
+                    status = "Yes"
+                else:
+                    h_u = free_h_u
+                    h_d = free_h_d
+                    status = "No"
+            hgl_up_list.append(h_u)
+            hgl_down_list.append(h_d)
+            status_list.append(status)
+
+        return np.array(hgl_up_list, dtype=float), np.array(hgl_down_list, dtype=float), status_list
+
 
 class HybridGravityPipe:
+    MAX_GRAVITY_YD = 0.9382  # Peak open-channel Manning capacity for a circular pipe
+
     def __init__(self, name, length, diameter, inv_up, inv_down, n_val, roughness, k_minor):
+        if length <= 0:
+            raise ValueError("Pipe length must be greater than 0.")
+        if diameter <= 0:
+            raise ValueError("Pipe diameter must be greater than 0.")
+        if n_val <= 0:
+            raise ValueError("Manning's n must be greater than 0.")
+        if roughness < 0:
+            raise ValueError("Pipe roughness must be >= 0.")
+        if k_minor < 0:
+            raise ValueError("Minor loss coefficient K must be >= 0.")
         self.name = name
         self.L = length
         self.D = diameter
@@ -108,59 +226,116 @@ class HybridGravityPipe:
         self.n = n_val
         self.roughness = roughness
         self.k_minor = k_minor
-        self.S = max((self.inv_up - self.inv_down) / self.L, 0.00001)
-        self.area = math.pi * (self.D / 2.0)**2
+        self.raw_slope = (self.inv_up - self.inv_down) / self.L
+        self.S = self.raw_slope if self.raw_slope > 0 else 0.0
+        self.area = math.pi * (self.D / 2.0) ** 2
+
+    def _circular_geom(self, y):
+        y_clamped = min(max(y, 1e-6), self.D * 0.9999)
+        r = self.D / 2.0
+        cos_arg = min(max(1.0 - (y_clamped / r), -1.0), 1.0)
+        theta = 2.0 * math.acos(cos_arg)
+        area = (r ** 2 / 2.0) * (theta - math.sin(theta))
+        perimeter = r * theta
+        return area, perimeter, area / perimeter
 
     def _calc_manning_flow(self, y):
-        if y <= 0: return 0.0
-        if y >= self.D: y = self.D * 0.9999 
-        r = self.D / 2.0
-        theta = 2.0 * math.acos(1.0 - (y / r))
-        area = (r**2 / 2.0) * (theta - math.sin(theta))
-        perimeter = r * theta
-        R = area / perimeter
-        return (1.49 / self.n) * area * (R**(2/3)) * math.sqrt(self.S)
+        if y <= 0 or self.S <= 0:
+            return 0.0
+        area, _, R = self._circular_geom(y)
+        return (1.49 / self.n) * area * (R ** (2.0 / 3.0)) * math.sqrt(self.S)
+
+    def _calc_friction_slope(self, Q, y):
+        if Q <= 0 or y <= 0:
+            return 0.0
+        area, _, R = self._circular_geom(y)
+        return ((Q * self.n) / (1.49 * area * (R ** (2.0 / 3.0)))) ** 2
+
+    def _swamee_jain(self, Re):
+        return 0.25 / (math.log10((self.roughness / (3.7 * self.D)) + (5.74 / (Re ** 0.9)))) ** 2
+
+    def _calc_friction_factor(self, Re):
+        if Re <= 2300.0:
+            return 64.0 / max(Re, 1e-12)
+        if Re >= 4000.0:
+            return self._swamee_jain(Re)
+        f_lam = 64.0 / 2300.0
+        f_turb = self._swamee_jain(4000.0)
+        t = (Re - 2300.0) / (4000.0 - 2300.0)
+        return f_lam + t * (f_turb - f_lam)
+
+    def _pressure_headloss(self, Q):
+        if Q <= 0.0:
+            return 0.0
+        velocity = Q / self.area
+        Re = (velocity * self.D) / KINEMATIC_VISCOSITY
+        f = self._calc_friction_factor(Re)
+        return (f * (self.L / self.D) + self.k_minor) * ((velocity ** 2) / (2.0 * G))
 
     def calculate_hydraulics(self, flow_array_cfs, tailwater_array=None):
-        hgl_up_array, hgl_down_array = [], []
-        surcharged_status = []
-        q_full_gravity = self._calc_manning_flow(self.D * 0.9999)
-        
-        for Q in flow_array_cfs:
-            if Q <= q_full_gravity:
-                y_min, y_max, y_guess = 0.0, self.D, self.D / 2.0 
-                for _ in range(50):
-                    Q_guess = self._calc_manning_flow(y_guess)
-                    if Q_guess < Q: y_min = y_guess 
-                    else: y_max = y_guess 
-                    y_guess = (y_min + y_max) / 2.0
-                hgl_down = self.inv_down + y_guess
-                hgl_up = self.inv_up + y_guess
-                surcharged_status.append("No")
-            else:
-                velocity = Q / self.area
-                Re = (velocity * self.D) / KINEMATIC_VISCOSITY
-                f = 0.04 if Re < 4000 else 0.25 / (math.log10((self.roughness / (3.7 * self.D)) + (5.74 / (Re**0.9))))**2
-                headloss = (f * (self.L / self.D) + self.k_minor) * ((velocity**2) / (2.0 * G))
-                hgl_down = self.inv_down + self.D
+        hgl_up_array, hgl_down_array, surcharged_status = [], [], []
+        q_max_gravity = self._calc_manning_flow(self.D * self.MAX_GRAVITY_YD) if self.raw_slope > 0 else 0.0
+        q_full_crown = self._calc_manning_flow(self.D * 0.9999) if self.raw_slope > 0 else 0.0
+        tw_iter = tailwater_array if tailwater_array is not None else [None] * len(flow_array_cfs)
+
+        for Q, tw in zip(flow_array_cfs, tw_iter):
+            if Q <= 0.0:
+                hgl_down = max(self.inv_down, tw) if tw is not None else self.inv_down
+                hgl_up = max(self.inv_up, tw) if tw is not None else self.inv_up
+                surcharged_status.append("Zero Flow")
+            elif self.raw_slope <= 0.0:
+                headloss = self._pressure_headloss(Q)
+                hgl_down = max(self.inv_down + self.D, tw) if tw is not None else self.inv_down + self.D
+                hgl_up = hgl_down + headloss
+                surcharged_status.append("Yes (Adverse)" if self.raw_slope < 0.0 else "Yes (Flat)")
+            elif Q > q_max_gravity:
+                headloss = self._pressure_headloss(Q)
+                hgl_down = max(self.inv_down + self.D, tw) if tw is not None else self.inv_down + self.D
                 hgl_up = hgl_down + headloss
                 surcharged_status.append("Yes (Press)")
-                
+            elif tw is not None and tw >= self.inv_down + self.D:
+                headloss = self._pressure_headloss(Q)
+                hgl_down = tw
+                hgl_up = tw + headloss
+                surcharged_status.append("Yes (Sub)")
+            else:
+                y_min, y_max = 0.0, self.D * self.MAX_GRAVITY_YD
+                for _ in range(60):
+                    y_guess = 0.5 * (y_min + y_max)
+                    if self._calc_manning_flow(y_guess) < Q:
+                        y_min = y_guess
+                    else:
+                        y_max = y_guess
+                y_guess = 0.5 * (y_min + y_max)
+                free_hgl_down = self.inv_down + y_guess
+                free_hgl_up = self.inv_up + y_guess
+                if tw is not None and tw > free_hgl_down:
+                    hgl_down = tw
+                    y_dn = min(tw - self.inv_down, self.D)
+                    y_up_est = min(max(tw - self.inv_up, y_guess), self.D)
+                    y_avg = 0.5 * (y_dn + y_up_est)
+                    hl = self._calc_friction_slope(Q, y_avg) * self.L
+                    hgl_up = max(tw, tw + hl) if tw >= free_hgl_up else max(free_hgl_up, tw + hl)
+                    surcharged_status.append("Yes (Sub)")
+                else:
+                    hgl_down = free_hgl_down
+                    hgl_up = free_hgl_up
+                    surcharged_status.append("No (Near Full)" if Q > q_full_crown else "No")
+
             hgl_down_array.append(hgl_down)
             hgl_up_array.append(hgl_up)
-            
-        hgl_down_array = np.array(hgl_down_array)
-        hgl_up_array = np.array(hgl_up_array)
-        
-        if tailwater_array is not None:
-            actual_hgl_down = np.maximum(hgl_down_array, tailwater_array)
-            actual_hgl_up = actual_hgl_down + (hgl_up_array - hgl_down_array)
-            hgl_down_array = actual_hgl_down
-            hgl_up_array = actual_hgl_up
-        return hgl_up_array, hgl_down_array, surcharged_status
+
+        return np.array(hgl_up_array, dtype=float), np.array(hgl_down_array, dtype=float), surcharged_status
+
 
 class PowerLawFlume:
     def __init__(self, name, length, C, n_exp, inv_up, inv_down):
+        if length <= 0:
+            raise ValueError("Flume length must be greater than 0.")
+        if C <= 0:
+            raise ValueError("Flume coefficient C must be greater than 0.")
+        if n_exp <= 0:
+            raise ValueError("Flume exponent n must be greater than 0.")
         self.name = name
         self.L = length
         self.C = C
@@ -169,50 +344,80 @@ class PowerLawFlume:
         self.inv_down = inv_down
 
     def calculate_hydraulics(self, flow_array_cfs, tailwater_array=None):
-        safe_flow = np.maximum(flow_array_cfs, 0.001)
-        head = (safe_flow / self.C) ** (1.0 / self.n_exp)
-        free_wse = self.inv_up + head
-        if tailwater_array is not None:
-            actual_wse = np.maximum(free_wse, tailwater_array)
-            is_submerged = ["Yes" if d_hgl > free else "No" for d_hgl, free in zip(tailwater_array, free_wse)]
-        else:
-            actual_wse = free_wse
-            is_submerged = ["No"] * 4
-        d_hgl = tailwater_array if tailwater_array is not None else np.array([self.inv_down] * 4)
-        return actual_wse, d_hgl, is_submerged
+        actual_wse = []
+        is_submerged = []
+        tw_iter = tailwater_array if tailwater_array is not None else [None] * len(flow_array_cfs)
+        for Q, tw in zip(flow_array_cfs, tw_iter):
+            if Q <= 0.0:
+                actual_wse.append(max(self.inv_up, tw) if tw is not None else self.inv_up)
+                is_submerged.append("Zero Flow")
+                continue
+            h_free = (Q / self.C) ** (1.0 / self.n_exp)
+            if tw is not None and tw > self.inv_up:
+                h2 = tw - self.inv_up
+                h1 = _solve_villemonte_head(h_free, h2, exponent=self.n_exp)
+                actual_wse.append(self.inv_up + h1)
+                is_submerged.append("Yes")
+            else:
+                actual_wse.append(self.inv_up + h_free)
+                is_submerged.append("No")
+        d_hgl = tailwater_array if tailwater_array is not None else np.array([self.inv_down] * len(flow_array_cfs))
+        return np.array(actual_wse, dtype=float), np.array(d_hgl, dtype=float), is_submerged
+
 
 class FixedHeadlossNode:
     def __init__(self, name, length, hl_adwf, hl_awwf, hl_phwwf, hl_pif, inv_up, inv_down):
+        if length < 0:
+            raise ValueError("Structure length must be >= 0.")
         self.name = name
         self.L = length
-        self.hl_array = np.array([hl_adwf, hl_awwf, hl_phwwf, hl_pif])
+        self.hl_array = np.array([hl_adwf, hl_awwf, hl_phwwf, hl_pif], dtype=float)
         self.inv_up = inv_up
         self.inv_down = inv_down
 
     def calculate_hydraulics(self, flow_array_cfs, tailwater_array=None):
-        if tailwater_array is None: tailwater_array = np.array([self.inv_down] * 4)
-        hgl_up = tailwater_array + self.hl_array
-        hgl_up = np.maximum(hgl_up, self.inv_up)
-        return hgl_up, tailwater_array, ["N/A"] * 4
+        if tailwater_array is None:
+            tailwater_array = np.array([self.inv_down] * len(flow_array_cfs), dtype=float)
+        hgl_up = np.maximum(tailwater_array + self.hl_array, self.inv_up)
+        return hgl_up, tailwater_array, ["N/A"] * len(flow_array_cfs)
+
 
 class PumpStation:
     def __init__(self, name, h0, q_d_mgd, h_d, inv_wet_well, inv_discharge):
+        if q_d_mgd <= 0:
+            raise ValueError("Pump design flow must be greater than 0 MGD.")
         self.name = name
         self.h0 = h0
         self.q_d_cfs = q_d_mgd * 1.5472
         self.h_d = h_d
         self.inv_wet_well = inv_wet_well
         self.inv_discharge = inv_discharge
-        safe_q = max(self.q_d_cfs, 0.001)
-        self.B = (self.h0 - self.h_d) / (safe_q**2)
-        self.L = 0 
-        
+        self.B = (self.h0 - self.h_d) / (self.q_d_cfs ** 2)
+        self.L = 0
+
     def calculate_hydraulics(self, flow_array_cfs, tailwater_array=None):
-        if tailwater_array is None: tailwater_array = np.array([self.inv_discharge] * 4)
-        tdh_array = self.h0 - (self.B * (flow_array_cfs**2))
-        wet_well_wse = tailwater_array - tdh_array
-        status = ["Pump Overrun!" if tdh < 0 else "OK" for tdh in tdh_array]
-        return wet_well_wse, tailwater_array, status
+        if tailwater_array is None:
+            tailwater_array = np.array([self.inv_discharge] * len(flow_array_cfs), dtype=float)
+        wet_well_list = []
+        status = []
+        inverted_curve = self.h_d > self.h0
+        for Q, tw in zip(flow_array_cfs, tailwater_array):
+            flags = []
+            if inverted_curve:
+                flags.append("Invalid Curve (h_d > h0)")
+            raw_tdh = self.h0 - (self.B * (Q ** 2))
+            if raw_tdh < 0.0:
+                tdh = 0.0
+                flags.append("Pump Overrun! (TDH < 0)")
+            else:
+                tdh = raw_tdh
+            ww = tw - tdh
+            if ww < self.inv_wet_well:
+                ww = self.inv_wet_well
+                flags.append("Low WW / Dry Floor!")
+            wet_well_list.append(ww)
+            status.append(" | ".join(flags) if flags else "OK")
+        return np.array(wet_well_list, dtype=float), np.array(tailwater_array, dtype=float), status
 
 class FlowModifier:
     def __init__(self, name, pct_downstream, inv_up, inv_down):
@@ -260,10 +465,10 @@ with st.sidebar.expander("➕ Create New Project", expanded=False):
 st.sidebar.markdown("---")
 # --- GLOBAL INPUTS ---
 st.sidebar.markdown("### 🌊 Global Flow Criteria (MGD)")
-adwf = st.sidebar.number_input("ADWF", value=2.0, step=0.5)
-awwf = st.sidebar.number_input("AWWF", value=4.0, step=0.5)
-phwwf = st.sidebar.number_input("PHWWF", value=6.0, step=0.5)
-pif = st.sidebar.number_input("PIF", value=8.0, step=0.5)
+adwf = st.sidebar.number_input("ADWF", value=2.0, min_value=0.0, step=0.5)
+awwf = st.sidebar.number_input("AWWF", value=4.0, min_value=0.0, step=0.5)
+phwwf = st.sidebar.number_input("PHWWF", value=6.0, min_value=0.0, step=0.5)
+pif = st.sidebar.number_input("PIF", value=8.0, min_value=0.0, step=0.5)
 
 flow_mgd = np.array([adwf, awwf, phwwf, pif])
 flow_cfs = flow_mgd * 1.5472
@@ -277,7 +482,22 @@ def get_attr(obj, possible_attrs, default="N/A"):
         if hasattr(obj, attr): return getattr(obj, attr)
     return default
 
+def is_duplicate_name(candidate_name, ignore_idx=None):
+    cleaned = candidate_name.strip()
+    for idx, el in enumerate(st.session_state['system']):
+        if ignore_idx is not None and idx == ignore_idx:
+            continue
+        if el.name.strip() == cleaned:
+            return True
+    return False
+
 def insert_element(new_element, loc_string):
+    if not new_element.name.strip():
+        st.error("Element name cannot be blank.")
+        return False
+    if is_duplicate_name(new_element.name):
+        st.error(f"Element name '{new_element.name}' already exists. Please choose a unique name.")
+        return False
     if loc_string == "Upstream End (Default)":
         st.session_state['system'].append(new_element)
     elif loc_string == "New Downstream Outfall (Index 0)":
@@ -288,7 +508,8 @@ def insert_element(new_element, loc_string):
             if el.name == target_name:
                 st.session_state['system'].insert(idx + 1, new_element)
                 break
-    save_database(st.session_state['db']) 
+    save_database(st.session_state['db'])
+    return True
 
 # 2. System Builder Area
 col1, col2 = st.columns([1, 2])
@@ -308,62 +529,70 @@ with col1:
     name = st.text_input("Element Name", f"Element {len(st.session_state['system']) + 1}")
     
     if element_type == "Hybrid Gravity Pipe":
-        L = st.number_input("Length (ft)", value=100.0)
-        D = st.number_input("Diameter (ft)", value=2.0)
+        L = st.number_input("Length (ft)", value=100.0, min_value=0.01)
+        D = st.number_input("Diameter (ft)", value=2.0, min_value=0.01)
         inv_up = st.number_input("Upstream Invert (ft)", value=98.0)
         inv_down = st.number_input("Downstream Invert (ft)", value=97.0)
+        if inv_up <= inv_down:
+            st.warning("Flat or adverse slope: pipe will be solved under full-pipe friction headloss.")
         if st.button("Add Pipe"):
-            insert_element(HybridGravityPipe(name, L, D, inv_up, inv_down, 0.013, 0.003, 1.5), insert_loc)
-            st.rerun()
+            if insert_element(HybridGravityPipe(name, L, D, inv_up, inv_down, 0.013, 0.003, 1.5), insert_loc):
+                st.rerun()
     elif element_type == "Rectangular Channel":
-        L_c = st.number_input("Length (ft)", value=50.0)
-        W_c = st.number_input("Width (ft)", value=4.0)
+        L_c = st.number_input("Length (ft)", value=50.0, min_value=0.01)
+        W_c = st.number_input("Width (ft)", value=4.0, min_value=0.01)
         inv_up_c = st.number_input("Upstream Invert (ft)", value=99.0)
         inv_down_c = st.number_input("Downstream Invert (ft)", value=98.5)
+        if inv_up_c <= inv_down_c:
+            st.warning("Flat or adverse slope: channel will be solved via downstream-controlled friction loss.")
         if st.button("Add Channel"):
-            insert_element(RectangularChannel(name, L_c, W_c, inv_up_c, inv_down_c, 0.013), insert_loc)
-            st.rerun()
+            if insert_element(RectangularChannel(name, L_c, W_c, inv_up_c, inv_down_c, 0.013), insert_loc):
+                st.rerun()
     elif element_type == "Rectangular Weir":
-        L_w = st.number_input("Crest Length (ft)", value=5.0)
+        L_w = st.number_input("Crest Length (ft)", value=5.0, min_value=0.01)
         crest = st.number_input("Crest Elevation (ft)", value=100.0)
         floor = st.number_input("Floor Elevation (ft)", value=90.0)
         if st.button("Add Weir"):
-            insert_element(RectangularWeir(name, L_w, crest, floor), insert_loc)
-            st.rerun()
+            if insert_element(RectangularWeir(name, L_w, crest, floor), insert_loc):
+                st.rerun()
     elif element_type == "Power Law Flume":
-        L_f = st.number_input("Structure Length (ft)", value=10.0)
-        C_val = st.number_input("Coefficient (C)", value=4.0, step=0.1)
-        n_val = st.number_input("Exponent (n)", value=1.522, step=0.01, format="%.3f")
+        L_f = st.number_input("Structure Length (ft)", value=10.0, min_value=0.01)
+        C_val = st.number_input("Coefficient (C)", value=4.0, min_value=0.001, step=0.1)
+        n_val = st.number_input("Exponent (n)", value=1.522, min_value=0.001, step=0.01, format="%.3f")
         inv_up_f = st.number_input("Throat Invert (ft)", value=95.0)
         inv_down_f = st.number_input("Downstream Invert (ft)", value=94.5)
         if st.button("Add Flume"):
-            insert_element(PowerLawFlume(name, L_f, C_val, n_val, inv_up_f, inv_down_f), insert_loc)
-            st.rerun()
+            if insert_element(PowerLawFlume(name, L_f, C_val, n_val, inv_up_f, inv_down_f), insert_loc):
+                st.rerun()
     elif element_type == "Fixed Headloss Node":
-        L_n = st.number_input("Structure Length (ft)", value=10.0)
-        hl_1 = st.number_input("ADWF Headloss (ft)", value=0.1, step=0.05)
-        hl_4 = st.number_input("PIF Headloss (ft)", value=0.6, step=0.05)
+        L_n = st.number_input("Structure Length (ft)", value=10.0, min_value=0.0)
+        hl_1 = st.number_input("ADWF Headloss (ft)", value=0.1, min_value=0.0, step=0.05)
+        hl_2 = st.number_input("AWWF Headloss (ft)", value=0.2, min_value=0.0, step=0.05)
+        hl_3 = st.number_input("PHWWF Headloss (ft)", value=0.35, min_value=0.0, step=0.05)
+        hl_4 = st.number_input("PIF Headloss (ft)", value=0.6, min_value=0.0, step=0.05)
         inv_up_n = st.number_input("Upstream Invert (ft)", value=95.0)
         inv_down_n = st.number_input("Downstream Invert (ft)", value=94.5)
         if st.button("Add Headloss Node"):
-            insert_element(FixedHeadlossNode(name, L_n, hl_1, hl_1*1.5, hl_1*2.5, hl_4, inv_up_n, inv_down_n), insert_loc)
-            st.rerun()
+            if insert_element(FixedHeadlossNode(name, L_n, hl_1, hl_2, hl_3, hl_4, inv_up_n, inv_down_n), insert_loc):
+                st.rerun()
     elif element_type == "Pump Station":
-        h0 = st.number_input("Shutoff Head (ft)", value=60.0)
-        q_d = st.number_input("Design Flow (MGD)", value=5.0)
-        h_d = st.number_input("Design Head (ft)", value=40.0)
+        h0 = st.number_input("Shutoff Head (ft)", value=60.0, min_value=0.0)
+        q_d = st.number_input("Design Flow (MGD)", value=5.0, min_value=0.001)
+        h_d = st.number_input("Design Head (ft)", value=40.0, min_value=0.0)
         inv_ww = st.number_input("Wet Well Invert (ft)", value=80.0)
         inv_dis = st.number_input("Discharge Invert (ft)", value=105.0)
         if st.button("Add Pump Station"):
-            insert_element(PumpStation(name, h0, q_d, h_d, inv_ww, inv_dis), insert_loc)
-            st.rerun()
+            if h_d > h0:
+                st.error("Design head must be <= shutoff head.")
+            elif insert_element(PumpStation(name, h0, q_d, h_d, inv_ww, inv_dis), insert_loc):
+                st.rerun()
     elif element_type == "Flow Modifier (Split/RAS)":
-        pct = st.number_input("Multiplier to Downstream Elements (%)", value=150.0)
+        pct = st.number_input("Multiplier to Downstream Elements (%)", value=150.0, min_value=0.0)
         inv_up_s = st.number_input("Upstream Invert (ft)", value=100.0)
         inv_down_s = st.number_input("Downstream Invert (ft)", value=99.5)
         if st.button("Add Flow Modifier"):
-            insert_element(FlowModifier(name, pct, inv_up_s, inv_down_s), insert_loc)
-            st.rerun()
+            if insert_element(FlowModifier(name, pct, inv_up_s, inv_down_s), insert_loc):
+                st.rerun()
 
     # ==========================================
     # ENHANCED EDIT MODULE 
@@ -384,36 +613,45 @@ with col1:
                 new_name = st.text_input("Name", value=target.name)
                 
                 if el_type == "HybridGravityPipe":
-                    new_L = st.number_input("Length (ft)", value=float(target.L))
-                    new_D = st.number_input("Diameter (ft)", value=float(target.D))
+                    new_L = st.number_input("Length (ft)", value=float(target.L), min_value=0.01)
+                    new_D = st.number_input("Diameter (ft)", value=float(target.D), min_value=0.01)
                     new_inv_up = st.number_input("U/S Invert (ft)", value=float(target.inv_up))
                     new_inv_down = st.number_input("D/S Invert (ft)", value=float(target.inv_down))
-                    new_n = st.number_input("Manning's n", value=float(target.n), format="%.3f")
+                    new_n = st.number_input("Manning's n", value=float(target.n), min_value=0.001, format="%.3f")
+                    new_roughness = st.number_input("Roughness (ft)", value=float(target.roughness), min_value=0.0, format="%.4f")
+                    new_k_minor = st.number_input("Minor Loss K", value=float(target.k_minor), min_value=0.0, format="%.2f")
                 elif el_type == "RectangularChannel":
-                    new_L = st.number_input("Length (ft)", value=float(target.L))
-                    new_W = st.number_input("Width (ft)", value=float(target.b))
+                    new_L = st.number_input("Length (ft)", value=float(target.L), min_value=0.01)
+                    new_W = st.number_input("Width (ft)", value=float(target.b), min_value=0.01)
                     new_inv_up = st.number_input("U/S Invert (ft)", value=float(target.inv_up))
                     new_inv_down = st.number_input("D/S Invert (ft)", value=float(target.inv_down))
+                    new_n = st.number_input("Manning's n", value=float(target.n), min_value=0.001, format="%.3f")
                 elif el_type == "RectangularWeir":
-                    new_L = st.number_input("Crest Length (ft)", value=float(target.L))
+                    new_L = st.number_input("Crest Length (ft)", value=float(target.L), min_value=0.01)
                     new_crest = st.number_input("Crest Elev (ft)", value=float(target.crest_elev))
                     new_floor = st.number_input("Floor Elev (ft)", value=float(target.floor_elev))
                 elif el_type == "PowerLawFlume":
-                    new_L = st.number_input("Length (ft)", value=float(target.L))
-                    new_C = st.number_input("Coefficient (C)", value=float(target.C))
-                    new_n_exp = st.number_input("Exponent (n)", value=float(target.n_exp), format="%.3f")
+                    new_L = st.number_input("Length (ft)", value=float(target.L), min_value=0.01)
+                    new_C = st.number_input("Coefficient (C)", value=float(target.C), min_value=0.001)
+                    new_n_exp = st.number_input("Exponent (n)", value=float(target.n_exp), min_value=0.001, format="%.3f")
                     new_inv_up = st.number_input("Throat Invert (ft)", value=float(target.inv_up))
                     new_inv_down = st.number_input("D/S Invert (ft)", value=float(target.inv_down))
                 elif el_type == "FixedHeadlossNode":
-                    new_L = st.number_input("Length (ft)", value=float(target.L))
+                    new_L = st.number_input("Length (ft)", value=float(target.L), min_value=0.0)
+                    new_hl_1 = st.number_input("ADWF Headloss (ft)", value=float(target.hl_array[0]), min_value=0.0, step=0.05)
+                    new_hl_2 = st.number_input("AWWF Headloss (ft)", value=float(target.hl_array[1]), min_value=0.0, step=0.05)
+                    new_hl_3 = st.number_input("PHWWF Headloss (ft)", value=float(target.hl_array[2]), min_value=0.0, step=0.05)
+                    new_hl_4 = st.number_input("PIF Headloss (ft)", value=float(target.hl_array[3]), min_value=0.0, step=0.05)
                     new_inv_up = st.number_input("U/S Invert (ft)", value=float(target.inv_up))
                     new_inv_down = st.number_input("D/S Invert (ft)", value=float(target.inv_down))
                 elif el_type == "PumpStation":
-                    new_h0 = st.number_input("Shutoff Head (ft)", value=float(target.h0))
+                    new_h0 = st.number_input("Shutoff Head (ft)", value=float(target.h0), min_value=0.0)
+                    new_q_d = st.number_input("Design Flow (MGD)", value=float(target.q_d_cfs / 1.5472), min_value=0.001)
+                    new_h_d = st.number_input("Design Head (ft)", value=float(target.h_d), min_value=0.0)
                     new_inv_ww = st.number_input("Wet Well Invert (ft)", value=float(target.inv_wet_well))
                     new_inv_dis = st.number_input("Discharge Invert (ft)", value=float(target.inv_discharge))
                 elif el_type == "FlowModifier":
-                    new_pct = st.number_input("Multiplier %", value=float(target.pct))
+                    new_pct = st.number_input("Multiplier %", value=float(target.pct), min_value=0.0)
                     new_inv_up = st.number_input("U/S Invert (ft)", value=float(target.inv_up))
                     new_inv_down = st.number_input("D/S Invert (ft)", value=float(target.inv_down))
 
@@ -422,15 +660,22 @@ with col1:
                 with c_del: del_clicked = st.form_submit_button("🗑️ Delete Element")
 
                 if save_clicked:
-                    if el_type == "HybridGravityPipe": st.session_state['system'][edit_idx] = HybridGravityPipe(new_name, new_L, new_D, new_inv_up, new_inv_down, new_n, target.roughness, target.k_minor)
-                    elif el_type == "RectangularChannel": st.session_state['system'][edit_idx] = RectangularChannel(new_name, new_L, new_W, new_inv_up, new_inv_down, target.n)
-                    elif el_type == "RectangularWeir": st.session_state['system'][edit_idx] = RectangularWeir(new_name, new_L, new_crest, new_floor)
-                    elif el_type == "PowerLawFlume": st.session_state['system'][edit_idx] = PowerLawFlume(new_name, new_L, new_C, new_n_exp, new_inv_up, new_inv_down)
-                    elif el_type == "FixedHeadlossNode": st.session_state['system'][edit_idx] = FixedHeadlossNode(new_name, new_L, target.hl_array[0], target.hl_array[1], target.hl_array[2], target.hl_array[3], new_inv_up, new_inv_down)
-                    elif el_type == "PumpStation": st.session_state['system'][edit_idx] = PumpStation(new_name, new_h0, target.q_d_cfs/1.5472, target.h_d, new_inv_ww, new_inv_dis)
-                    elif el_type == "FlowModifier": st.session_state['system'][edit_idx] = FlowModifier(new_name, new_pct, new_inv_up, new_inv_down)
-                    save_database(st.session_state['db']) 
-                    st.rerun()
+                    if not new_name.strip():
+                        st.error("Element name cannot be blank.")
+                    elif is_duplicate_name(new_name, ignore_idx=edit_idx):
+                        st.error(f"Element name '{new_name}' already exists. Please choose a unique name.")
+                    elif el_type == "PumpStation" and new_h_d > new_h0:
+                        st.error("Design head must be <= shutoff head.")
+                    else:
+                        if el_type == "HybridGravityPipe": st.session_state['system'][edit_idx] = HybridGravityPipe(new_name, new_L, new_D, new_inv_up, new_inv_down, new_n, new_roughness, new_k_minor)
+                        elif el_type == "RectangularChannel": st.session_state['system'][edit_idx] = RectangularChannel(new_name, new_L, new_W, new_inv_up, new_inv_down, new_n)
+                        elif el_type == "RectangularWeir": st.session_state['system'][edit_idx] = RectangularWeir(new_name, new_L, new_crest, new_floor)
+                        elif el_type == "PowerLawFlume": st.session_state['system'][edit_idx] = PowerLawFlume(new_name, new_L, new_C, new_n_exp, new_inv_up, new_inv_down)
+                        elif el_type == "FixedHeadlossNode": st.session_state['system'][edit_idx] = FixedHeadlossNode(new_name, new_L, new_hl_1, new_hl_2, new_hl_3, new_hl_4, new_inv_up, new_inv_down)
+                        elif el_type == "PumpStation": st.session_state['system'][edit_idx] = PumpStation(new_name, new_h0, new_q_d, new_h_d, new_inv_ww, new_inv_dis)
+                        elif el_type == "FlowModifier": st.session_state['system'][edit_idx] = FlowModifier(new_name, new_pct, new_inv_up, new_inv_down)
+                        save_database(st.session_state['db'])
+                        st.rerun()
                 elif del_clicked:
                     st.session_state['system'].pop(edit_idx)
                     save_database(st.session_state['db']) 
@@ -476,16 +721,34 @@ with col2:
                 "Status (PIF)": status[3]
             })
 
+            el_type_name = type(element).__name__
+            if el_type_name == "RectangularWeir":
+                export_length = "N/A"
+                export_dim = element.L
+            elif el_type_name == "HybridGravityPipe":
+                export_length = element.L
+                export_dim = element.D
+            elif el_type_name == "RectangularChannel":
+                export_length = element.L
+                export_dim = element.b
+            else:
+                export_length = get_attr(element, ['L'], "N/A")
+                export_dim = "N/A"
+
             master_export_list.append({
                 "Project": st.session_state['current_project'],
                 "Element Name": element.name,
-                "Type": type(element).__name__,
-                "Length (ft)": get_attr(element, ['L'], "N/A"),
-                "Width / Dia / Crest (ft)": get_attr(element, ['D', 'b', 'L'], "N/A"),
-                "Upstream Invert (ft)": get_attr(element, ['inv_up', 'inv_wet_well', 'floor_elev'], "N/A"),
-                "Downstream Invert (ft)": get_attr(element, ['inv_down', 'inv_discharge', 'crest_elev'], "N/A"),
+                "Type": el_type_name,
+                "Length (ft)": export_length,
+                "Width / Dia / Crest Length (ft)": export_dim,
+                "Upstream Invert (ft)": get_attr(element, ['inv_up', 'inv_wet_well'], "N/A"),
+                "Downstream Invert (ft)": get_attr(element, ['inv_down', 'inv_discharge'], "N/A"),
+                "Weir Crest Elev (ft)": get_attr(element, ['crest_elev'], "N/A"),
+                "Weir Floor Elev (ft)": get_attr(element, ['floor_elev'], "N/A"),
                 "Manning's n": get_attr(element, ['n'], "N/A"),
                 "Local ADWF (MGD)": np.round(local_mgd[0], 2),
+                "Local AWWF (MGD)": np.round(local_mgd[1], 2),
+                "Local PHWWF (MGD)": np.round(local_mgd[2], 2),
                 "Local PIF (MGD)": np.round(local_mgd[3], 2),
                 "ADWF U/S HGL (ft)": np.round(hgl_up[0], 3),
                 "AWWF U/S HGL (ft)": np.round(hgl_up[1], 3),
@@ -515,19 +778,19 @@ if len(st.session_state['system']) > 0:
     
     tailwater = None
     all_hgl_up, all_hgl_down = {}, {}
-    for element in st.session_state['system']: 
+    for element in st.session_state['system']:
         u, d, _ = element.calculate_hydraulics(element.local_flow, tailwater)
-        all_hgl_up[element.name] = u
-        all_hgl_down[element.name] = d
+        all_hgl_up[id(element)] = u
+        all_hgl_down[id(element)] = d
         tailwater = u
-        
+
     current_x = 0
-    
+
     for idx, element in enumerate(ordered_system):
         el_type = type(element).__name__
-        end_x = current_x 
-        u_hgl = all_hgl_up[element.name]
-        d_hgl = all_hgl_down[element.name]
+        end_x = current_x
+        u_hgl = all_hgl_up[id(element)]
+        d_hgl = all_hgl_down[id(element)]
         
         label_x = current_x
         label_y = 0
@@ -563,7 +826,7 @@ if len(st.session_state['system']) > 0:
                 
         if idx < len(ordered_system) - 1:
             next_element = ordered_system[idx + 1]
-            next_u_hgl = all_hgl_up[next_element.name]
+            next_u_hgl = all_hgl_up[id(next_element)]
             drop_start = u_hgl if el_type == "RectangularWeir" else d_hgl
             for i in range(4):
                 ax.plot([end_x, end_x], [drop_start[i], next_u_hgl[i]], color=colors[i], linewidth=2, linestyle=':')
